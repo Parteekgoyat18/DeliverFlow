@@ -43,3 +43,12 @@ export class ConflictError extends AppError {
     super(message, { httpStatus: HTTP_STATUS.CONFLICT, code });
   }
 }
+
+export class TooManyRequestsError extends AppError {
+  constructor(
+    message = "Too many attempts, please try again later",
+    code = "TOO_MANY_REQUESTS"
+  ) {
+    super(message, { httpStatus: HTTP_STATUS.TOO_MANY_REQUESTS, code });
+  }
+}

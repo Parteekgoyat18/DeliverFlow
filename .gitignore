@@ -15,6 +15,7 @@
 
 # next.js
 /.next/
+/.next-test-*/
 /out/
 
 # production
@@ -37,6 +38,18 @@ yarn-error.log*
 # vercel
 .vercel
 
+# local-disk dev fallback for proof-of-delivery object storage
+# (storage.service.js) — never committed, never served statically
+/.local-storage/
+
 # typescript
 *.tsbuildinfo
 next-env.d.ts
+
+# test tooling — ephemeral, never committed (PROGRESS.md/TESTING.md: tests
+# use their own in-memory MongoDB and a throwaway test server, never real
+# dev/prod data)
+/tests/.tmp/
+/test-results/
+/playwright-report/
+/blob-report/

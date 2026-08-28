@@ -1,0 +1,69 @@
+name: CI
+
+# Verification only — no deployment step here. Vercel deploys via its own
+# GitHub integration (a separate app, not this workflow): every push gets a
+# preview deployment, and pushes to the production branch get a production
+# deployment, automatically, once the repo is connected in the Vercel
+# dashboard. See DEPLOYMENT.md.
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+
+# Cancel superseded runs on the same branch/PR so pushing twice in a row
+# doesn't burn double the minutes.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run lint
+
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      # Unit + integration: each spins up its own throwaway in-memory
+      # MongoDB (mongodb-memory-server) and, for integration, its own
+      # isolated `next dev` server — no external database or secrets
+      # needed here. See TESTING.md.
+      - run: npm test
+
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Verify production build
+        env:
+          # `next build` loads server/config/env.js while collecting route
+          # data, so it needs schema-valid values even though nothing here
+          # ever connects to a real database or third-party service — this
+          # step never boots the server. Obviously-fake, CI-only values;
+          # real secrets live in Vercel's Environment Variables, never here.
+          NODE_ENV: production
+          NEXT_PUBLIC_APP_URL: https://ci-build-check.example.com
+          MONGODB_URI: mongodb://127.0.0.1:27017/deliverflow_ci_build_unused
+          JWT_ACCESS_SECRET: ci-build-only-access-secret-not-a-real-secret-00
+          JWT_REFRESH_SECRET: ci-build-only-refresh-secret-not-a-real-secret-0
+          CSRF_SECRET: ci-build-only-csrf-secret-not-a-real-secret-000000000
+        run: npm run build

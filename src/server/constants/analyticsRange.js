@@ -1,0 +1,9 @@
+export const ANALYTICS_RANGE = Object.freeze({
+  TODAY: "TODAY",
+  YESTERDAY: "YESTERDAY",
+  LAST_7_DAYS: "LAST_7_DAYS",
+  LAST_30_DAYS: "LAST_30_DAYS",
+  CUSTOM: "CUSTOM",
+});
+
+export const ANALYTICS_RANGE_VALUES = Object.values(ANALYTICS_RANGE);

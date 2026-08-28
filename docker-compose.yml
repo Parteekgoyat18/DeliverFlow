@@ -1,0 +1,42 @@
+# Local, one-command way to run DeliverFlow + MongoDB together — for
+# reviewing the app without a local Node/Mongo install. The recommended
+# deployment target is still Vercel + MongoDB Atlas (see DEPLOYMENT.md);
+# this is a local/dev convenience, not a production topology.
+#
+# Usage:
+#   cp .env.example .env.docker   # fill in JWT/CSRF secrets at minimum
+#   docker compose up --build
+#   open http://localhost:3000
+#
+# `mongo` runs as a standalone node (no replica set), same as most local
+# dev setups — the app already handles this via withOptionalTransaction's
+# no-transaction fallback (src/server/config/db.js).
+
+services:
+  mongo:
+    image: mongo:7
+    restart: unless-stopped
+    ports:
+      - "27017:27017"
+    volumes:
+      - deliverflow-mongo-data:/data/db
+
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      - mongo
+    ports:
+      - "3000:3000"
+    env_file:
+      - .env.docker
+    environment:
+      # Overrides whatever MONGODB_URI is in .env.docker — inside the
+      # compose network the database is reachable at the service name, not
+      # localhost.
+      MONGODB_URI: mongodb://mongo:27017/deliverflow_docker
+
+volumes:
+  deliverflow-mongo-data:

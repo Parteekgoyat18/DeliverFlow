@@ -12,6 +12,11 @@ const eslintConfig = defineConfig([
     "out/**",
     "build/**",
     "next-env.d.ts",
+    // Isolated build output for the integration/E2E test servers (see
+    // TESTING.md) — same reason as .next/ above, just a different dir per
+    // NEXT_TEST_DIST_DIR (next.config.mjs) so a test server can run
+    // alongside a real `next dev`.
+    ".next-test-*/**",
   ]),
 ]);
 

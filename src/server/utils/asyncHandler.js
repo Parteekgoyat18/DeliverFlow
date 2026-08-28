@@ -5,7 +5,7 @@ export function asyncHandler(handler) {
     try {
       return await handler(request, context);
     } catch (error) {
-      return handleApiError(error);
+      return handleApiError(error, request);
     }
   };
 }

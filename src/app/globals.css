@@ -1,26 +1,135 @@
 @import "tailwindcss";
 
+/*
+ * DeliverFlow design system — "Nature Inspired: Earthy & Calm".
+ * Single deliberate light theme (no dark-mode counterpart is defined for
+ * these tokens); raw values live in --df-*, @theme inline exposes them as
+ * Tailwind utilities (bg-primary, text-muted, border-border, rounded-lg,
+ * shadow-md, ...).
+ */
 :root {
-  --background: #ffffff;
-  --foreground: #171717;
+  --df-primary: #2e7032;
+  --df-primary-dark: #164a2f;
+  --df-primary-foreground: #ffffff;
+  --df-secondary: #55745c;
+  --df-secondary-foreground: #ffffff;
+  --df-accent: #e8f5e9;
+  --df-accent-strong: #dceeda;
+  --df-accent-foreground: #164a2f;
+  --df-selection: #a3b89e;
+
+  --df-forest: #164a2f;
+  --df-forest-light: #205b38;
+
+  --df-background: #f7f8f3;
+  --df-card: #ffffff;
+  --df-foreground: #172937;
+  --df-muted: #687280;
+  --df-border: #e5e7e8;
+
+  --df-success: #2e7032;
+  --df-success-bg: #e8f5e9;
+  --df-warning: #c98a2e;
+  --df-warning-bg: #f7f3ec;
+  --df-danger: #9a3b2b;
+  --df-danger-dark: #7e2f22;
+  --df-danger-bg: #faeae5;
+  --df-info: #46545c;
+  --df-info-bg: #eef1ef;
+  --df-olive: #637a32;
+  --df-olive-bg: #eef4d9;
+
+  --df-radius-sm: 0.5rem;
+  --df-radius-md: 0.625rem;
+  --df-radius-lg: 0.875rem;
+  --df-radius-xl: 1rem;
+
+  --df-shadow-xs: 0 1px 2px 0 rgb(22 74 47 / 0.03);
+  --df-shadow-sm: 0 4px 20px 0 rgb(22 74 47 / 0.04);
+  --df-shadow-md: 0 8px 28px -4px rgb(22 74 47 / 0.07);
+  --df-shadow-lg: 0 16px 40px -12px rgb(22 74 47 / 0.14);
 }
 
 @theme inline {
-  --color-background: var(--background);
-  --color-foreground: var(--foreground);
-  --font-sans: var(--font-geist-sans);
-  --font-mono: var(--font-geist-mono);
-}
+  --color-primary: var(--df-primary);
+  --color-primary-dark: var(--df-primary-dark);
+  --color-primary-foreground: var(--df-primary-foreground);
+  --color-secondary: var(--df-secondary);
+  --color-secondary-foreground: var(--df-secondary-foreground);
+  --color-accent: var(--df-accent);
+  --color-accent-strong: var(--df-accent-strong);
+  --color-accent-foreground: var(--df-accent-foreground);
 
-@media (prefers-color-scheme: dark) {
-  :root {
-    --background: #0a0a0a;
-    --foreground: #ededed;
-  }
+  --color-forest: var(--df-forest);
+  --color-forest-light: var(--df-forest-light);
+
+  --color-background: var(--df-background);
+  --color-card: var(--df-card);
+  --color-foreground: var(--df-foreground);
+  --color-muted: var(--df-muted);
+  --color-border: var(--df-border);
+
+  --color-success: var(--df-success);
+  --color-success-bg: var(--df-success-bg);
+  --color-warning: var(--df-warning);
+  --color-warning-bg: var(--df-warning-bg);
+  --color-danger: var(--df-danger);
+  --color-danger-dark: var(--df-danger-dark);
+  --color-danger-bg: var(--df-danger-bg);
+  --color-info: var(--df-info);
+  --color-info-bg: var(--df-info-bg);
+  --color-olive: var(--df-olive);
+  --color-olive-bg: var(--df-olive-bg);
+
+  --font-sans: var(--font-jakarta), "Inter", ui-sans-serif, system-ui, -apple-system, sans-serif;
+  --font-mono: var(--font-geist-mono), ui-monospace, SFMono-Regular, monospace;
+
+  --radius-sm: var(--df-radius-sm);
+  --radius-md: var(--df-radius-md);
+  --radius-lg: var(--df-radius-lg);
+  --radius-xl: var(--df-radius-xl);
+
+  --shadow-xs: var(--df-shadow-xs);
+  --shadow-sm: var(--df-shadow-sm);
+  --shadow-md: var(--df-shadow-md);
+  --shadow-lg: var(--df-shadow-lg);
 }
 
 body {
-  background: var(--background);
-  color: var(--foreground);
-  font-family: Arial, Helvetica, sans-serif;
+  background: var(--df-background);
+  color: var(--df-foreground);
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+::selection {
+  /*
+   * Muted sage, deliberately between --df-accent's pale tint and
+   * --df-primary's solid depth so it reads as a highlight over either
+   * (chat bubbles included) instead of blending in. Text color is left
+   * alone — it's already legible against its own background.
+   */
+  background: color-mix(in srgb, var(--df-selection) 55%, transparent);
+}
+
+/*
+ * Type hierarchy reference for future page work (not yet applied to
+ * individual pages — see AGENTS-level task scope):
+ *   Page title    text-2xl sm:text-[28px] font-semibold tracking-tight text-foreground
+ *   Section title text-lg font-semibold tracking-tight text-foreground
+ *   Card title    text-sm font-semibold text-foreground
+ *   Body          text-sm text-foreground
+ *   Secondary     text-sm text-muted
+ */
+
+@layer utilities {
+  .scrollbar-hide {
+    scrollbar-width: none;
+    -ms-overflow-style: none;
+  }
+
+  .scrollbar-hide::-webkit-scrollbar {
+    display: none;
+  }
 }

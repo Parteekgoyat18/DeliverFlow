@@ -1,0 +1,7 @@
+export const DELIVERY_STAFF_STATUS = Object.freeze({
+  ACTIVE: "ACTIVE",
+  INACTIVE: "INACTIVE",
+  SUSPENDED: "SUSPENDED",
+});
+
+export const DELIVERY_STAFF_STATUS_VALUES = Object.values(DELIVERY_STAFF_STATUS);
