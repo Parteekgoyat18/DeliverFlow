@@ -6,9 +6,11 @@ const nextConfig = {
   devIndicators: false,
   // Produces .next/standalone (app + only the node_modules it actually
   // needs) so the Dockerfile can ship a minimal runtime image instead of
-  // copying the whole node_modules tree. No effect on `next dev` or on the
-  // Vercel deploy path (Vercel ignores `output` and traces natively).
-  output: "standalone",
+  // copying the whole node_modules tree. Skipped on Vercel (VERCEL=1 is set
+  // automatically in every Vercel build) — its own adapter traces and
+  // packages functions itself, and "standalone" output there breaks that
+  // (ENOENT on .next/next-server.js.nft.json).
+  output: process.env.VERCEL ? undefined : "standalone",
   async headers() {
     return [
       {
