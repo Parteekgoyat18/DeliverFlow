@@ -1,6 +1,7 @@
 import Link from "next/link";
 import { Button } from "@/components/ui/Button";
 import { Badge } from "@/components/ui/Badge";
+import { Logo } from "@/components/layout/Logo";
 
 // Public marketing page at "/". Unauthenticated visitors land here;
 // authenticated users are redirected straight to /dashboard by proxy.js
@@ -117,9 +118,7 @@ export default function LandingPage() {
     <div className="flex min-h-screen flex-col bg-card">
       <header className="sticky top-0 z-30 border-b border-border bg-card/80 backdrop-blur">
         <div className="mx-auto flex h-16 w-full max-w-6xl items-center justify-between px-4 sm:px-6">
-          <span className="text-sm font-semibold tracking-tight text-foreground">
-            DeliverFlow
-          </span>
+          <Logo href="/" />
           <nav className="flex items-center gap-2">
             <Link href="/login">
               <Button variant="ghost" size="sm">

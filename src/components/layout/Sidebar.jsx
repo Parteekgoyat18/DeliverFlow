@@ -10,6 +10,7 @@ import { ROLE_LABELS } from "@/lib/superAdmin";
 import { Badge } from "@/components/ui/Badge";
 import { cn } from "@/lib/cn";
 import { DecorativeLeaves } from "@/components/layout/DecorativeLeaves";
+import { Logo } from "@/components/layout/Logo";
 import {
   DashboardIcon,
   PackageIcon,
@@ -27,7 +28,6 @@ import {
   FileTextIcon,
   ListCheckIcon,
   ClockHistoryIcon,
-  LeafIcon,
   ChevronLeftIcon,
   CloseIcon,
   DotsVerticalIcon,
@@ -343,21 +343,6 @@ function ProfileCard({ collapsed }) {
   );
 }
 
-function Logo({ collapsed }) {
-  return (
-    <Link href="/dashboard" className="flex items-center gap-2 overflow-hidden">
-      <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md bg-white/10 text-white">
-        <LeafIcon className="h-[18px] w-[18px]" />
-      </span>
-      {!collapsed && (
-        <span className="truncate text-[15px] font-semibold tracking-tight text-white">
-          DeliverFlow
-        </span>
-      )}
-    </Link>
-  );
-}
-
 function AiAssistantButton({ isOpen, onClick }) {
   return (
     <button
@@ -406,7 +391,7 @@ export function Sidebar() {
             isSidebarCollapsed ? "justify-center px-2" : "justify-between"
           )}
         >
-          <Logo collapsed={isSidebarCollapsed} />
+          <Logo collapsed={isSidebarCollapsed} variant="inverted" />
           {!isSidebarCollapsed && canUseAiAssistant && (
             <AiAssistantButton isOpen={isAiAssistantOpen} onClick={toggleAiAssistant} />
           )}
@@ -455,7 +440,7 @@ export function Sidebar() {
               transition={{ type: "tween", duration: 0.25, ease: "easeOut" }}
             >
               <div className="flex h-16 shrink-0 items-center justify-between px-4">
-                <Logo collapsed={false} />
+                <Logo collapsed={false} variant="inverted" />
                 <div className="flex items-center gap-1">
                   {canUseAiAssistant && (
                     <AiAssistantButton
