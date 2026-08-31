@@ -15,6 +15,7 @@ import {
   CloseIcon,
   CheckCircleIcon,
 } from "@/components/layout/icons";
+import { FormattedMessageText } from "@/components/ai/FormattedMessageText";
 
 const GREETING = {
   id: "greeting",
@@ -62,7 +63,7 @@ function MessageBubble({ message }) {
           : "self-start bg-accent text-accent-foreground"
       )}
     >
-      {message.text}
+      <FormattedMessageText text={message.text} />
     </div>
   );
 }

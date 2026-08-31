@@ -9,6 +9,7 @@ import { cn } from "@/lib/cn";
 import { Button } from "@/components/ui/Button";
 import { Input } from "@/components/ui/Input";
 import { ToolResultCard, ConfirmationPromptCard } from "@/components/ai/OpsResultCards";
+import { FormattedMessageText } from "@/components/ai/FormattedMessageText";
 import { SendIcon, CloseIcon, SparklesIcon, CheckCircleIcon } from "@/components/layout/icons";
 
 const GREETING = {
@@ -125,7 +126,7 @@ function MessageBubble({ message, onConfirm, onCancel }) {
           : "self-start bg-accent text-accent-foreground"
       )}
     >
-      {message.text}
+      <FormattedMessageText text={message.text} />
     </div>
   );
 }
