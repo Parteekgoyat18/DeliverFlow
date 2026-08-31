@@ -16,17 +16,18 @@ const aiResultLimitSchema = z.coerce.number().int().min(1).max(20).default(10);
 
 /**
  * Request body for the Business Owner/Manager ops assistant
- * (businesses/me/ai-assistant). `history` is the raw Anthropic messages
- * array the client resends verbatim every turn, same opaque-blob treatment
- * as aiAssistant.validation.js's schema for the customer assistant — only
- * bounded here, never deep-validated. Exactly one of `message` (a normal
- * chat turn) or `confirmAction` (resolving a paused mutating tool call) must
- * be present; opsAiAssistant.service.js's converseOpsAssistant branches on
- * which one arrived.
+ * (businesses/me/ai-assistant). `sessionId` identifies an in-flight Claude
+ * Agent SDK conversation held in opsAiAssistant.service.js's in-memory turn
+ * registry — absent on the very first message of a new conversation, then
+ * echoed back by the client on every later call (including confirm/cancel,
+ * where it's required to find the paused turn). Exactly one of `message` (a
+ * normal chat turn) or `confirmAction` (resolving a paused mutating tool
+ * call) must be present; opsAiAssistant.service.js's converseOpsAssistant
+ * branches on which one arrived.
  */
 export const opsAiAssistantRequestSchema = z
   .object({
-    history: z.array(z.any()).max(80).default([]),
+    sessionId: z.string().trim().min(1).max(200).optional(),
     message: z.string().trim().min(1, "Message is required").max(1000).optional(),
     confirmAction: z.enum(["confirm", "cancel"]).optional(),
   })
@@ -37,6 +38,13 @@ export const opsAiAssistantRequestSchema = z
       ctx.addIssue({
         code: "custom",
         message: "Provide exactly one of message or confirmAction",
+      });
+    }
+    if (hasConfirm && !data.sessionId) {
+      ctx.addIssue({
+        code: "custom",
+        message: "sessionId is required to confirm or cancel a pending action",
+        path: ["sessionId"],
       });
     }
   });

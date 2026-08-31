@@ -38,6 +38,13 @@ const envSchema = z.object({
   // same non-fatal-missing-config pattern as Cloudinary/Razorpay above, so the
   // core complaint-logging flow keeps working without a key.
   ANTHROPIC_API_KEY: z.string().optional(),
+  // Claude subscription OAuth token (e.g. from `claude setup-token`) — the
+  // Ops Assistant's Agent SDK engine (opsAiAssistant.service.js) accepts
+  // this as an alternative to ANTHROPIC_API_KEY, since it runs through the
+  // real Claude Code harness rather than raw Messages API calls. NOT read
+  // by anthropicClient.js — that raw-API path 429s on OAuth tokens even
+  // when they authenticate, so isAiConfigured() there stays API-key-only.
+  ANTHROPIC_AUTH_TOKEN: z.string().optional(),
   ANTHROPIC_MODEL: z.string().default("claude-opus-5"),
 });
 

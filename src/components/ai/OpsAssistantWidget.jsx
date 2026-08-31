@@ -134,11 +134,15 @@ function MessageBubble({ message, onConfirm, onCancel }) {
  * Floating conversational ops assistant for Business Owner/Manager users
  * (AppShell.jsx) — a parallel, broader-tool-set sibling to
  * OrderAssistantWidget.jsx (the CUSTOMER-only ordering widget), sharing its
- * same stateless-history/open-close-via-UIContext architecture but posting
- * to businesses/me/ai-assistant instead. Read tool results render as cards
- * inline; a mutating tool call comes back as `pendingAction` instead of
- * having already run, so it renders as a Confirm/Cancel prompt that
- * re-posts `{history, confirmAction}` rather than a new free-text message.
+ * open-close-via-UIContext wiring but posting to businesses/me/ai-assistant
+ * instead. Unlike the customer widget, this one is session-based, not
+ * stateless-history: opsAiAssistant.service.js runs on the Claude Agent SDK
+ * and holds the conversation server-side, so the client only round-trips an
+ * opaque `sessionId` (absent on the first message). Read tool results
+ * render as cards inline; a mutating tool call comes back as `pendingAction`
+ * instead of having already run, so it renders as a Confirm/Cancel prompt
+ * that re-posts `{sessionId, confirmAction}` rather than a new free-text
+ * message.
  */
 export function OpsAssistantWidget() {
   const toast = useToast();
@@ -146,7 +150,7 @@ export function OpsAssistantWidget() {
   const [messages, setMessages] = useState([GREETING]);
   const [draft, setDraft] = useState("");
   const [isSending, setIsSending] = useState(false);
-  const historyRef = useRef([]);
+  const sessionIdRef = useRef(undefined);
   const nextIdRef = useRef(1);
   const messageListRef = useRef(null);
 
@@ -166,10 +170,10 @@ export function OpsAssistantWidget() {
       setIsSending(true);
       try {
         const { data } = await api.post("/businesses/me/ai-assistant", {
-          history: historyRef.current,
+          ...(sessionIdRef.current ? { sessionId: sessionIdRef.current } : {}),
           ...(confirmAction ? { confirmAction } : { message }),
         });
-        historyRef.current = data.history ?? [];
+        sessionIdRef.current = data.sessionId ?? sessionIdRef.current;
         (data.toolCalls ?? []).forEach((toolCall) => {
           appendMessage({ role: "toolResult", toolCall });
         });

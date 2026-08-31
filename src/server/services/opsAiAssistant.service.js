@@ -1,4 +1,5 @@
-import { getAnthropicClient, isAiConfigured } from "@/server/utils/anthropicClient";
+import { z } from "zod";
+import { query, tool, createSdkMcpServer } from "@anthropic-ai/claude-agent-sdk";
 import { env } from "@/server/config/env";
 import { AppError } from "@/server/errors/AppError";
 import { assertStaffPermission } from "@/server/services/business.service";
@@ -41,15 +42,82 @@ import {
   AI_UPDATABLE_STATUSES,
 } from "@/server/validation/opsAiAssistant.validation";
 
-// Same rationale as aiOrderAssistant.service.js's identical constants: a
-// short-lived conversational call, bounded well under the route's own
-// lifetime. MAX_TOOL_ITERATIONS is higher than the customer assistant's (3)
-// because a realistic turn here often chains two read tools (resolve a name
-// to an id, then look up that id) before reaching the tool that actually
-// answers the question or pauses for confirmation.
-const REQUEST_TIMEOUT_MS = 20_000;
+/**
+ * Ops Assistant, powered by @anthropic-ai/claude-agent-sdk (the Claude Code
+ * harness) instead of a raw @anthropic-ai/sdk messages loop — this is a
+ * deliberate, separate choice from aiOrderAssistant.service.js and
+ * complaintClassifier.service.js (still raw Messages API via
+ * utils/anthropicClient.js). Why: this business's ANTHROPIC_AUTH_TOKEN is a
+ * Claude Code setup-token — it authenticates fine but the raw Messages API
+ * 429s on it immediately, while it works normally through the real Claude
+ * Code binary the Agent SDK spawns. Consequences worth knowing:
+ *
+ *  - Each turn spawns a native Claude Code subprocess. Requires a
+ *    long-lived Node process (`next start` / `next dev`) — will NOT work on
+ *    Vercel serverless functions.
+ *  - `activeTurns` below is an in-memory Map, one per Node process. A
+ *    paused confirmation does not survive a server restart, and this
+ *    doesn't work across multiple horizontally-scaled instances. Accepted
+ *    tradeoff for now — flagged clearly rather than silently broken later.
+ *  - Conversation history itself is NOT held here — the Agent SDK persists
+ *    each session's transcript to disk (~/.claude/projects/...) and we
+ *    resume it by id, so a plain follow-up message survives a restart even
+ *    though a paused confirmation does not.
+ */
+
+const SERVER_NAME = "ops";
 const MAX_TOOL_ITERATIONS = 6;
-const HISTORY_MAX_BYTES = 60_000;
+const TURN_WAIT_TIMEOUT_MS = 45_000;
+const PENDING_TURN_TTL_MS = 10 * 60 * 1000;
+
+// Every built-in Claude Code tool, explicitly denied — this is a business
+// chatbot answering questions through our own tools, never a filesystem/
+// shell agent. Belt-and-suspenders: omitting these from allowedTools
+// already fails them closed (permissionMode 'default' + no canUseTool
+// callback denies anything not explicitly allowed), and denyAnythingNotOurs
+// below is the real hard gate — this list just makes the intent explicit.
+// The second group (Artifact..Workflow) isn't a documented Claude Code
+// built-in list at all — it's an org/workspace-level tool set observed
+// empirically on this OAuth token's account, unaffected by settingSources.
+const DISALLOWED_BUILTIN_TOOLS = [
+  "Read",
+  "Write",
+  "Edit",
+  "Glob",
+  "Grep",
+  "Bash",
+  "WebSearch",
+  "WebFetch",
+  "ToolSearch",
+  "Agent",
+  "Skill",
+  "AskUserQuestion",
+  "TaskCreate",
+  "TaskUpdate",
+  "Artifact",
+  "CronCreate",
+  "CronDelete",
+  "CronList",
+  "DesignSync",
+  "EnterPlanMode",
+  "EnterWorktree",
+  "ExitPlanMode",
+  "ExitWorktree",
+  "ListAgents",
+  "Monitor",
+  "NotebookEdit",
+  "PushNotification",
+  "ReportFindings",
+  "ScheduleWakeup",
+  "SendMessage",
+  "TaskOutput",
+  "TaskStop",
+  "Workflow",
+];
+
+function isAgentSdkConfigured() {
+  return Boolean(env.ANTHROPIC_API_KEY || env.ANTHROPIC_AUTH_TOKEN);
+}
 
 function buildSystemPrompt() {
   const today = new Date().toISOString().slice(0, 10);
@@ -67,16 +135,43 @@ You only help with this business's delivery operations — orders, customers, de
 }
 
 /**
- * Read-only tools: executed automatically the moment the model calls them.
- * `run` translates the model's (already re-validated) input into the exact
- * query shape the wrapped service function expects, filling in every field
- * that function reads even when the AI-facing schema didn't expose it
- * (e.g. listOrders' pagination/sort/paymentStatus) — the AI tool surface is
- * intentionally narrower than the full human-driven query API.
+ * z.coerce.date() (used by listOrdersQuerySchema/analyticsQuerySchema's
+ * dateFrom/dateTo, which aiListOrdersInputSchema/aiGetBusinessAnalyticsInputSchema
+ * pick up as-is) cannot be represented in JSON Schema at all — confirmed
+ * empirically: z.toJSONSchema() throws "Date cannot be represented in JSON
+ * Schema" on it, and when that happens inside the MCP server's tools/list
+ * handler for even ONE tool, the whole server comes back with an empty
+ * tool list (every tool silently vanishes, not just the offending one).
+ * Fix: give the SDK a JSON-schema-safe override (a plain ISO date string)
+ * for just these two fields' *advertised* shape, while buildReadTool still
+ * re-validates with the real inputSchema (z.coerce.date() included) so the
+ * wrapped service functions keep receiving real Date objects — same
+ * split the old hand-written JSON-schema TOOLS array already had between
+ * what Claude sees and what actually gets parsed.
+ */
+const DATE_RANGE_MCP_OVERRIDE = {
+  dateFrom: z.iso.date().optional().describe("ISO date, inclusive."),
+  dateTo: z.iso.date().optional().describe("ISO date, inclusive."),
+};
+
+/**
+ * Read-only tool definitions: `run` translates the model's (already
+ * re-validated) input into the exact query shape the wrapped service
+ * function expects, filling in every field that function reads even when
+ * the AI-facing schema didn't expose it (e.g. listOrders' pagination/sort/
+ * paymentStatus) — the AI tool surface is intentionally narrower than the
+ * full human-driven query API. `description` is deliberately specific
+ * prompt-engineering (exact phrases like "pending orders" / "top delivery
+ * boy") — keep it in sync with README/support scripts, not just the code.
+ * `mcpShape`, when present, is what's actually advertised to Claude via
+ * tool() instead of inputSchema.shape — see DATE_RANGE_MCP_OVERRIDE above.
  */
 const READ_TOOLS = {
   list_orders: {
+    description:
+      'List/search orders for this business, optionally filtered by status, a free-text search (order number or customer name/phone/email), amount range, or date range. Use this for "pending orders", "orders by status", "active deliveries" (status ASSIGNED/OUT_FOR_DELIVERY/ARRIVED/OTP_VERIFIED), "delayed deliveries" (status DELIVERY_ATTEMPTED), or finding an order by number or customer.',
     inputSchema: aiListOrdersInputSchema,
+    mcpShape: { ...aiListOrdersInputSchema.shape, ...DATE_RANGE_MCP_OVERRIDE },
     displayType: "orderList",
     run: (user, input) =>
       listOrders(user, {
@@ -95,11 +190,14 @@ const READ_TOOLS = {
       }),
   },
   get_order: {
+    description:
+      "Get full detail for one order by its internal id (resolve a name/order-number with list_orders first).",
     inputSchema: aiGetOrderInputSchema,
     displayType: "orderDetail",
     run: (user, input) => getOrder(user, input.orderId),
   },
   list_customers: {
+    description: "Search customers by name, phone, or email.",
     inputSchema: aiListCustomersInputSchema,
     displayType: "customerList",
     run: (user, input) =>
@@ -115,17 +213,20 @@ const READ_TOOLS = {
       }),
   },
   get_customer: {
+    description: "Get a customer's profile by their internal id.",
     inputSchema: aiGetCustomerInputSchema,
     displayType: "customerDetail",
     run: (user, input) => getCustomer(user, input.customerId),
   },
   get_customer_order_history: {
+    description: 'Get a customer\'s previous orders by their id. Use this for "show <name>\'s previous orders".',
     inputSchema: aiGetCustomerOrderHistoryInputSchema,
     displayType: "customerOrderHistory",
     run: (user, input) =>
       getCustomerOrderHistory(user, input.customerId, { page: 1, limit: input.limit }),
   },
   list_delivery_staff: {
+    description: "Search delivery staff/executives by name, employee code, status, or availability.",
     inputSchema: aiListDeliveryStaffInputSchema,
     displayType: "staffList",
     run: (user, input) =>
@@ -142,22 +243,30 @@ const READ_TOOLS = {
       }),
   },
   get_delivery_staff: {
+    description: "Get a delivery staff member's profile by their internal id.",
     inputSchema: aiGetDeliveryStaffInputSchema,
     displayType: "staffDetail",
     run: (user, input) => getDeliveryExecutive(user, input.deliveryStaffId),
   },
   get_delivery_staff_performance: {
+    description:
+      "Get one delivery staff member's performance stats (assigned, delivered, active, failed, cancelled, completion rate) by their id.",
     inputSchema: aiGetDeliveryStaffPerformanceInputSchema,
     displayType: "staffPerformance",
     run: (user, input) => getDeliveryExecutivePerformanceMetrics(user, input.deliveryStaffId),
   },
   get_business_dashboard: {
+    description:
+      'Get today\'s operational snapshot: today\'s revenue, pending/assigned/active/failed order counts, COD pending amount, and recent activity. Use this for "today\'s revenue" or a general status check.',
     inputSchema: aiGetBusinessDashboardInputSchema,
     displayType: "dashboard",
     run: (user) => getBusinessDashboard(user),
   },
   get_business_analytics: {
+    description:
+      'Get analytics over a date range: order/revenue totals, delivery success rate, and per-delivery-staff performance sorted by most delivered (use this to find the top-performing delivery staff). Use this for "this month\'s revenue", "who is my top delivery boy", or "delivery success rate".',
     inputSchema: aiGetBusinessAnalyticsInputSchema,
+    mcpShape: { ...aiGetBusinessAnalyticsInputSchema.shape, ...DATE_RANGE_MCP_OVERRIDE },
     displayType: "analytics",
     permission: STAFF_PERMISSION.VIEW_ANALYTICS,
     run: (user, input) => getBusinessAnalytics(user, input),
@@ -165,14 +274,15 @@ const READ_TOOLS = {
 };
 
 /**
- * Mutating tools: never executed inline. When the model calls one, its
- * validated input is used only to build a human-readable preview (via
- * read-only calls) that's returned to the client as `pendingAction` — the
- * real `execute` only ever runs from converseOpsAssistant's confirm path,
- * after the user has explicitly approved it in the UI.
+ * Mutating tool definitions. Unlike the read tools, `execute` never runs
+ * inside the same call that validated the input — buildOpsMcpServer's
+ * handler pauses first (see below) and only calls `execute` after the
+ * user's own confirm/cancel request resolves the pause.
  */
 const MUTATING_TOOLS = {
   create_order: {
+    description:
+      "Create a new order for an existing customer — resolve the customer's id with list_customers first. Pauses for the user's explicit confirmation before the order is actually created.",
     inputSchema: aiOpsCreateOrderInputSchema,
     permission: STAFF_PERMISSION.MANAGE_ORDERS,
     danger: false,
@@ -198,6 +308,8 @@ const MUTATING_TOOLS = {
     execute: (user, input, meta) => createOrder(user, input, meta),
   },
   assign_order: {
+    description:
+      "Assign (or reassign) an order to a delivery staff member — resolve both ids first via list_orders/list_delivery_staff. Pauses for confirmation.",
     inputSchema: aiAssignOrderInputSchema,
     permission: STAFF_PERMISSION.ASSIGN_DELIVERIES,
     danger: false,
@@ -219,6 +331,8 @@ const MUTATING_TOOLS = {
       assignDeliveryStaff(user, input.orderId, input.deliveryStaffId, meta),
   },
   update_order_status: {
+    description:
+      "Move an order to a new status (e.g. out for delivery, arrived, delivered). Do not use this to assign a staff member (use assign_order) or to cancel (use cancel_order). Pauses for confirmation.",
     inputSchema: aiUpdateOrderStatusInputSchema,
     permission: STAFF_PERMISSION.MANAGE_ORDERS,
     danger: false,
@@ -237,6 +351,7 @@ const MUTATING_TOOLS = {
       changeOrderStatus(user, input.orderId, { toStatus: input.toStatus, note: input.note }, meta),
   },
   cancel_order: {
+    description: "Cancel an order. Destructive and hard to reverse — always pauses for the user's explicit confirmation.",
     inputSchema: aiCancelOrderInputSchema,
     permission: STAFF_PERMISSION.MANAGE_ORDERS,
     danger: true,
@@ -261,497 +376,375 @@ const MUTATING_TOOLS = {
   },
 };
 
-// Claude-facing tool declarations — deliberately looser than the Zod schemas
-// above (no cross-field rules, minimal descriptions of business logic); the
-// Zod schemas re-validate every tool_use.input independently before it's
-// ever used, so this JSON schema only needs to guide the model, not enforce
-// correctness.
-const TOOLS = [
-  {
-    name: "list_orders",
-    description:
-      'List/search orders for this business, optionally filtered by status, a free-text search (order number or customer name/phone/email), amount range, or date range. Use this for "pending orders", "orders by status", "active deliveries" (status ASSIGNED/OUT_FOR_DELIVERY/ARRIVED/OTP_VERIFIED), "delayed deliveries" (status DELIVERY_ATTEMPTED), or finding an order by number or customer.',
-    input_schema: {
-      type: "object",
-      properties: {
-        status: { type: "string", enum: [...ORDER_STATUS_VALUES, "ALL"] },
-        search: { type: "string", description: "Order number (e.g. \"1024\") or customer name/phone/email." },
-        amountMin: { type: "number" },
-        amountMax: { type: "number" },
-        dateFrom: { type: "string", description: "ISO date, inclusive." },
-        dateTo: { type: "string", description: "ISO date, inclusive." },
-        limit: { type: "integer", minimum: 1, maximum: 20, description: "Default 10." },
-      },
-    },
-  },
-  {
-    name: "get_order",
-    description:
-      "Get full detail for one order by its internal id (resolve a name/order-number with list_orders first).",
-    input_schema: {
-      type: "object",
-      properties: { orderId: { type: "string" } },
-      required: ["orderId"],
-    },
-  },
-  {
-    name: "list_customers",
-    description: "Search customers by name, phone, or email.",
-    input_schema: {
-      type: "object",
-      properties: {
-        search: { type: "string" },
-        limit: { type: "integer", minimum: 1, maximum: 20 },
-      },
-    },
-  },
-  {
-    name: "get_customer",
-    description: "Get a customer's profile by their internal id.",
-    input_schema: {
-      type: "object",
-      properties: { customerId: { type: "string" } },
-      required: ["customerId"],
-    },
-  },
-  {
-    name: "get_customer_order_history",
-    description: 'Get a customer\'s previous orders by their id. Use this for "show <name>\'s previous orders".',
-    input_schema: {
-      type: "object",
-      properties: {
-        customerId: { type: "string" },
-        limit: { type: "integer", minimum: 1, maximum: 20 },
-      },
-      required: ["customerId"],
-    },
-  },
-  {
-    name: "list_delivery_staff",
-    description: "Search delivery staff/executives by name, employee code, status, or availability.",
-    input_schema: {
-      type: "object",
-      properties: {
-        search: { type: "string" },
-        status: { type: "string", enum: [...DELIVERY_STAFF_STATUS_VALUES, "ALL"] },
-        availability: { type: "string", enum: [...AVAILABILITY_VALUES, "ALL"] },
-        limit: { type: "integer", minimum: 1, maximum: 20 },
-      },
-    },
-  },
-  {
-    name: "get_delivery_staff",
-    description: "Get a delivery staff member's profile by their internal id.",
-    input_schema: {
-      type: "object",
-      properties: { deliveryStaffId: { type: "string" } },
-      required: ["deliveryStaffId"],
-    },
-  },
-  {
-    name: "get_delivery_staff_performance",
-    description:
-      "Get one delivery staff member's performance stats (assigned, delivered, active, failed, cancelled, completion rate) by their id.",
-    input_schema: {
-      type: "object",
-      properties: { deliveryStaffId: { type: "string" } },
-      required: ["deliveryStaffId"],
-    },
-  },
-  {
-    name: "get_business_dashboard",
-    description:
-      'Get today\'s operational snapshot: today\'s revenue, pending/assigned/active/failed order counts, COD pending amount, and recent activity. Use this for "today\'s revenue" or a general status check.',
-    input_schema: { type: "object", properties: {} },
-  },
-  {
-    name: "get_business_analytics",
-    description:
-      'Get analytics over a date range: order/revenue totals, delivery success rate, and per-delivery-staff performance sorted by most delivered (use this to find the top-performing delivery staff). Use this for "this month\'s revenue", "who is my top delivery boy", or "delivery success rate".',
-    input_schema: {
-      type: "object",
-      properties: {
-        range: { type: "string", enum: ANALYTICS_RANGE_VALUES, description: "Defaults to LAST_7_DAYS." },
-        dateFrom: { type: "string", description: "ISO date, required only when range is CUSTOM." },
-        dateTo: { type: "string", description: "ISO date, required only when range is CUSTOM." },
-      },
-    },
-  },
-  {
-    name: "create_order",
-    description:
-      "Create a new order for an existing customer — resolve the customer's id with list_customers first. Pauses for the user's explicit confirmation before the order is actually created.",
-    input_schema: {
-      type: "object",
-      properties: {
-        customerId: { type: "string", description: "From list_customers." },
-        deliveryAddress: {
-          type: "object",
-          properties: {
-            line1: { type: "string" },
-            line2: { type: "string" },
-            city: { type: "string" },
-            state: { type: "string" },
-            postalCode: { type: "string" },
-            landmark: { type: "string" },
-          },
-          required: ["line1", "city"],
-        },
-        items: {
-          type: "array",
-          minItems: 1,
-          items: {
-            type: "object",
-            properties: {
-              name: { type: "string" },
-              quantity: { type: "integer", minimum: 1 },
-              unitPrice: { type: "number", minimum: 0 },
-              notes: { type: "string" },
-            },
-            required: ["name", "quantity", "unitPrice"],
-          },
-        },
-        paymentMethod: { type: "string", enum: PAYMENT_METHOD_VALUES },
-        notes: { type: "string" },
-      },
-      required: ["customerId", "deliveryAddress", "items", "paymentMethod"],
-    },
-  },
-  {
-    name: "assign_order",
-    description:
-      "Assign (or reassign) an order to a delivery staff member — resolve both ids first via list_orders/list_delivery_staff. Pauses for confirmation.",
-    input_schema: {
-      type: "object",
-      properties: { orderId: { type: "string" }, deliveryStaffId: { type: "string" } },
-      required: ["orderId", "deliveryStaffId"],
-    },
-  },
-  {
-    name: "update_order_status",
-    description:
-      "Move an order to a new status (e.g. out for delivery, arrived, delivered). Do not use this to assign a staff member (use assign_order) or to cancel (use cancel_order). Pauses for confirmation.",
-    input_schema: {
-      type: "object",
-      properties: {
-        orderId: { type: "string" },
-        toStatus: { type: "string", enum: AI_UPDATABLE_STATUSES },
-        note: { type: "string" },
-      },
-      required: ["orderId", "toStatus"],
-    },
-  },
-  {
-    name: "cancel_order",
-    description:
-      "Cancel an order. Destructive and hard to reverse — always pauses for the user's explicit confirmation.",
-    input_schema: {
-      type: "object",
-      properties: { orderId: { type: "string" }, reason: { type: "string" } },
-      required: ["orderId"],
-    },
-  },
-];
+function jsonResult(data, isError = false) {
+  return { content: [{ type: "text", text: JSON.stringify(data) }], isError };
+}
 
-function toolErrorResult(toolUseId, message) {
+/**
+ * One in-flight conversation turn. Registered in `activeTurns` under the
+ * Claude Agent SDK's own session_id the moment it's known (see
+ * runConsumptionLoop), which doubles as the id the client round-trips as
+ * `sessionId`. `settleWaiter` is armed fresh by whichever HTTP request is
+ * currently waiting (startTurn or continueTurn) and fired exactly once by
+ * whatever happens next (a mutating tool pausing, or the whole turn ending)
+ * — see armWaiter/fireWaiter.
+ */
+function createTurnState() {
   return {
-    role: "user",
-    content: [
-      {
-        type: "tool_result",
-        tool_use_id: toolUseId,
-        content: JSON.stringify({ error: message }),
-        is_error: true,
-      },
-    ],
+    claudeSessionId: null,
+    toolCalls: [],
+    replyText: null,
+    pendingAction: null,
+    confirmResolver: null,
+    settleWaiter: null,
+    resultSubtype: null,
+    finalText: null,
+    stopReason: null,
+    finished: false,
+    abortController: new AbortController(),
+    expiryTimer: null,
   };
 }
 
-/**
- * Executes one read tool immediately. Never throws — a validation failure, a
- * permission denial, or any thrown AppError all become a normal (isError)
- * tool_result the model can relay conversationally, same convention
- * aiOrderAssistant.service.js's executeCreateOrderTool established. Anything
- * that isn't an AppError is logged server-side and never leaked to the model
- * or the user, matching handleApiError.js's "log unexpected, never leak" rule.
- */
-async function executeReadTool(user, toolDef, toolUse) {
-  const parsed = toolDef.inputSchema.safeParse(toolUse.input ?? {});
-  if (!parsed.success) {
-    return {
-      message: toolErrorResult(
-        toolUse.id,
-        "Those details weren't valid — please clarify and try again."
-      ),
-      display: null,
-    };
-  }
+const activeTurns = new Map();
 
-  try {
-    if (toolDef.permission) {
-      await assertStaffPermission(user, toolDef.permission);
-    }
-    const data = await toolDef.run(user, parsed.data);
-    return {
-      message: {
-        role: "user",
-        content: [{ type: "tool_result", tool_use_id: toolUse.id, content: JSON.stringify(data) }],
-      },
-      display: { tool: toolUse.name, displayType: toolDef.displayType, data },
-    };
-  } catch (error) {
-    const safeMessage =
-      error instanceof AppError ? error.message : "Could not complete that request right now.";
-    if (!(error instanceof AppError)) {
-      console.error(`[opsAiAssistant.service] read tool "${toolUse.name}" failed`, error);
-    }
-    return { message: toolErrorResult(toolUse.id, safeMessage), display: null };
+function armWaiter(turn) {
+  return new Promise((resolve) => {
+    turn.settleWaiter = resolve;
+  });
+}
+
+function fireWaiter(turn, event) {
+  const settle = turn.settleWaiter;
+  turn.settleWaiter = null;
+  if (settle) settle(event);
+}
+
+function cleanupTurn(turn) {
+  if (turn.expiryTimer) clearTimeout(turn.expiryTimer);
+  if (turn.claudeSessionId && activeTurns.get(turn.claudeSessionId) === turn) {
+    activeTurns.delete(turn.claudeSessionId);
   }
 }
 
-/**
- * A mutating tool was just called for the first time this turn: validate its
- * input and build a preview, but never execute it here. Returns
- * `{pause:true, pendingAction}` on success (the caller stops the loop and
- * hands this to the client), or `{pause:false, toolResultMessage}` if the
- * input was invalid or the preview lookup itself failed — both of those are
- * ordinary tool errors the model should see and can recover from, not
- * something worth pausing for.
- */
-async function tryPauseForConfirmation(user, toolUse, toolDef) {
-  const parsed = toolDef.inputSchema.safeParse(toolUse.input ?? {});
-  if (!parsed.success) {
-    return {
-      pause: false,
-      toolResultMessage: toolErrorResult(
-        toolUse.id,
-        "Those details weren't complete or valid — please clarify and try again."
-      ),
-    };
-  }
-
-  try {
-    const preview = await toolDef.buildPreview(user, parsed.data);
-    return {
-      pause: true,
-      pendingAction: {
-        tool: toolUse.name,
-        danger: Boolean(toolDef.danger),
-        input: parsed.data,
-        preview,
-      },
-    };
-  } catch (error) {
-    const safeMessage =
-      error instanceof AppError ? error.message : "Could not prepare that action right now.";
-    if (!(error instanceof AppError)) {
-      console.error(`[opsAiAssistant.service] preview for "${toolUse.name}" failed`, error);
-    }
-    return { pause: false, toolResultMessage: toolErrorResult(toolUse.id, safeMessage) };
-  }
-}
-
-function findTrailingToolUse(messages) {
-  const lastMessage = messages[messages.length - 1];
-  if (!lastMessage || lastMessage.role !== "assistant" || !Array.isArray(lastMessage.content)) {
-    return null;
-  }
-  return lastMessage.content.find((block) => block?.type === "tool_use") ?? null;
+function scheduleExpiry(turn) {
+  turn.expiryTimer = setTimeout(() => {
+    if (turn.finished) return;
+    turn.abortController.abort();
+  }, PENDING_TURN_TTL_MS);
+  if (typeof turn.expiryTimer.unref === "function") turn.expiryTimer.unref();
 }
 
 /**
- * Resolves the pending mutating tool_use sitting at the end of `messages`
- * (the only source of truth for what runs — never a client-supplied params
- * object) into a real tool_result: "cancel" always succeeds with a
- * non-error result, "confirm" re-validates the input one more time,
- * re-asserts the tool's permission, and only then actually calls the real
- * service function. Trusting the history's own tool_use here (rather than
- * anything else the client might send) is safe even against a tampered
- * resend because the wrapped service functions independently re-check
- * tenant/permission/business-rules against live DB state regardless of what
- * the resent history claims — see changeOrderStatus's transition table and
- * assignDeliveryStaff's staff-must-be-ACTIVE check.
+ * Builds one read tool for the MCP server. Runs and returns immediately —
+ * no pausing. Never throws: a validation failure, a permission denial, or
+ * any thrown AppError all become a normal (isError) tool result the model
+ * can relay conversationally. Anything that isn't an AppError is logged
+ * server-side and never leaked to the model or the user, matching
+ * handleApiError.js's "log unexpected, never leak" rule.
  */
-async function settlePendingAction(user, toolUse, toolDef, confirmAction, meta, toolCalls) {
-  const parsed = toolDef.inputSchema.safeParse(toolUse.input ?? {});
-  if (!parsed.success) {
-    return toolErrorResult(toolUse.id, "That action is no longer valid — please ask again.");
-  }
-
-  if (confirmAction === "cancel") {
-    return {
-      role: "user",
-      content: [
-        { type: "tool_result", tool_use_id: toolUse.id, content: JSON.stringify({ cancelled: true }) },
-      ],
-    };
-  }
-
-  try {
-    if (toolDef.permission) {
-      await assertStaffPermission(user, toolDef.permission);
+function buildReadTool(name, def, user, turn) {
+  return tool(name, def.description, def.mcpShape ?? def.inputSchema.shape, async (rawInput) => {
+    const parsed = def.inputSchema.safeParse(rawInput ?? {});
+    if (!parsed.success) {
+      return jsonResult({ error: "Those details weren't valid — please clarify and try again." }, true);
     }
-    const result = await toolDef.execute(user, parsed.data, meta);
-    toolCalls.push({ tool: toolUse.name, displayType: toolDef.resultDisplayType, data: result });
-    return {
-      role: "user",
-      content: [{ type: "tool_result", tool_use_id: toolUse.id, content: JSON.stringify(result) }],
-    };
-  } catch (error) {
-    const safeMessage =
-      error instanceof AppError ? error.message : "Could not complete that action right now.";
-    if (!(error instanceof AppError)) {
-      console.error(`[opsAiAssistant.service] execute "${toolUse.name}" failed`, error);
+    try {
+      if (def.permission) await assertStaffPermission(user, def.permission);
+      const data = await def.run(user, parsed.data);
+      turn.toolCalls.push({ tool: name, displayType: def.displayType, data });
+      return jsonResult(data);
+    } catch (error) {
+      const safeMessage =
+        error instanceof AppError ? error.message : "Could not complete that request right now.";
+      if (!(error instanceof AppError)) {
+        console.error(`[opsAiAssistant.service] read tool "${name}" failed`, error);
+      }
+      return jsonResult({ error: safeMessage }, true);
     }
-    return toolErrorResult(toolUse.id, safeMessage);
-  }
+  });
 }
 
 /**
- * The bounded Claude tool-calling loop, shared by both a fresh user message
- * and a just-resolved confirm/cancel — both simply push one more message
- * onto `messages` before calling this. Read tools execute inline and the
- * loop continues; the first mutating tool call in a turn stops the loop and
- * returns a pendingAction instead of executing. Never throws — every
- * failure resolves to a plain reply string, mirroring
- * aiOrderAssistant.service.js's converseOrderAssistant.
+ * Builds one mutating tool. Validates and builds a preview immediately,
+ * then PAUSES right here — inside the handler, not via canUseTool — by
+ * awaiting a promise only continueTurn() can resolve, after the user's own
+ * confirm/cancel request arrives. Claude never sees that a pause happened;
+ * from its side the tool call just took a while and came back with either
+ * `{cancelled:true}` or the real result, exactly like a slow read tool.
  */
-async function runLoop(user, messages, toolCalls) {
-  try {
-    const client = getAnthropicClient();
-
-    for (let iteration = 0; iteration < MAX_TOOL_ITERATIONS; iteration += 1) {
-      const response = await client.messages.create(
-        {
-          model: env.ANTHROPIC_MODEL,
-          max_tokens: 1024,
-          system: buildSystemPrompt(),
-          tools: TOOLS,
-          messages,
-          output_config: { effort: "medium" },
-        },
-        { timeout: REQUEST_TIMEOUT_MS }
+function buildMutatingTool(name, def, user, turn, meta) {
+  return tool(name, def.description, def.inputSchema.shape, async (rawInput) => {
+    const parsed = def.inputSchema.safeParse(rawInput ?? {});
+    if (!parsed.success) {
+      return jsonResult(
+        { error: "Those details weren't complete or valid — please clarify and try again." },
+        true
       );
-
-      messages.push({ role: "assistant", content: response.content });
-
-      if (response.stop_reason === "refusal") {
-        return {
-          reply: "Sorry, I can't help with that — could you rephrase your request?",
-          pendingAction: null,
-          toolCalls,
-          history: messages,
-        };
-      }
-
-      if (response.stop_reason !== "tool_use") {
-        const textBlock = response.content.find((block) => block.type === "text");
-        return {
-          reply: textBlock?.text ?? "Sorry, I didn't catch that — could you try again?",
-          pendingAction: null,
-          toolCalls,
-          history: messages,
-        };
-      }
-
-      const toolUse = response.content.find((block) => block.type === "tool_use");
-      if (!toolUse) {
-        return {
-          reply: "Sorry, something went wrong on my end — could you try that again?",
-          pendingAction: null,
-          toolCalls,
-          history: messages,
-        };
-      }
-
-      const mutatingDef = MUTATING_TOOLS[toolUse.name];
-      if (mutatingDef) {
-        const pending = await tryPauseForConfirmation(user, toolUse, mutatingDef);
-        if (pending.pause) {
-          const textBlock = response.content.find((block) => block.type === "text");
-          return {
-            reply: textBlock?.text ?? null,
-            pendingAction: pending.pendingAction,
-            toolCalls,
-            history: messages,
-          };
-        }
-        messages.push(pending.toolResultMessage);
-        continue;
-      }
-
-      const readDef = READ_TOOLS[toolUse.name];
-      const { message: resultMessage, display } = readDef
-        ? await executeReadTool(user, readDef, toolUse)
-        : { message: toolErrorResult(toolUse.id, "Unknown tool"), display: null };
-      messages.push(resultMessage);
-      if (display) toolCalls.push(display);
     }
 
-    return {
-      reply: "Let's continue this in a moment — please try sending your last message again.",
-      pendingAction: null,
-      toolCalls,
-      history: messages,
-    };
+    try {
+      if (def.permission) await assertStaffPermission(user, def.permission);
+      const preview = await def.buildPreview(user, parsed.data);
+
+      const decision = await new Promise((resolve, reject) => {
+        turn.pendingAction = { tool: name, danger: Boolean(def.danger), input: parsed.data, preview };
+        turn.confirmResolver = resolve;
+        turn.abortController.signal.addEventListener(
+          "abort",
+          () => reject(new Error("This conversation timed out waiting for a confirmation.")),
+          { once: true }
+        );
+        fireWaiter(turn, "pending");
+      });
+      turn.pendingAction = null;
+
+      if (decision === "cancel") {
+        return jsonResult({ cancelled: true });
+      }
+
+      if (def.permission) await assertStaffPermission(user, def.permission);
+      const result = await def.execute(user, parsed.data, meta);
+      turn.toolCalls.push({ tool: name, displayType: def.resultDisplayType, data: result });
+      return jsonResult(result);
+    } catch (error) {
+      const safeMessage =
+        error instanceof AppError ? error.message : "Could not complete that action right now.";
+      if (!(error instanceof AppError)) {
+        console.error(`[opsAiAssistant.service] mutating tool "${name}" failed`, error);
+      }
+      return jsonResult({ error: safeMessage }, true);
+    }
+  });
+}
+
+function buildOpsMcpServer(user, turn, meta) {
+  const tools = [
+    ...Object.entries(READ_TOOLS).map(([name, def]) => buildReadTool(name, def, user, turn)),
+    ...Object.entries(MUTATING_TOOLS).map(([name, def]) => buildMutatingTool(name, def, user, turn, meta)),
+  ];
+  // alwaysLoad: true — otherwise the SDK defers MCP tool schemas behind the
+  // ToolSearch built-in by default, which we deliberately disallow below
+  // (this is a fixed 14-tool business surface, not something worth an
+  // extra search round-trip for), and Claude would have no way to discover
+  // any of these tools exist at all.
+  return createSdkMcpServer({ name: SERVER_NAME, version: "1.0.0", tools, alwaysLoad: true });
+}
+
+function qualifiedToolNames() {
+  return [...Object.keys(READ_TOOLS), ...Object.keys(MUTATING_TOOLS)].map(
+    (name) => `mcp__${SERVER_NAME}__${name}`
+  );
+}
+
+/**
+ * Hard code-level deny-by-default gate, independent of DISALLOWED_BUILTIN_TOOLS
+ * and settingSources. Observed empirically: the spawned Claude Code
+ * subprocess can expose a much larger tool set than the documented
+ * built-ins (org/workspace-level tools tied to the OAuth token's policy
+ * tier — Artifact, Workflow, SendMessage, CronCreate, etc.), and
+ * `settingSources: []` does NOT suppress those. allowedTools already
+ * auto-approves our own tools without ever calling this (confirmed:
+ * bare allowedTools entries short-circuit canUseTool entirely) — this
+ * callback only ever runs for something we did NOT list, so it must
+ * always deny.
+ */
+async function denyAnythingNotOurs(toolName) {
+  if (qualifiedToolNames().includes(toolName)) return { behavior: "allow" };
+  return { behavior: "deny", message: "This tool isn't available to the ops assistant." };
+}
+
+/**
+ * Consumes the query() async generator to completion, updating `turn` as
+ * messages arrive and firing the waiter whenever a mutating tool pauses or
+ * the whole turn ends. Deliberately not awaited by its caller — it keeps
+ * running in the background across the HTTP request that started it, which
+ * is exactly what lets a paused confirmation survive into a second request.
+ */
+async function runConsumptionLoop(turn, asyncGenerator) {
+  try {
+    for await (const message of asyncGenerator) {
+      if (message.type === "system" && message.subtype === "init") {
+        turn.claudeSessionId = message.session_id;
+        activeTurns.set(turn.claudeSessionId, turn);
+        scheduleExpiry(turn);
+      } else if (message.type === "assistant") {
+        const textBlock = message.message.content.find((block) => block.type === "text");
+        if (textBlock?.text) turn.replyText = textBlock.text;
+      } else if (message.type === "result") {
+        turn.resultSubtype = message.subtype;
+        turn.finalText = message.subtype === "success" ? message.result : null;
+        turn.stopReason = message.stop_reason ?? null;
+        turn.finished = true;
+      }
+    }
   } catch (error) {
-    console.error("[opsAiAssistant.service] converseOpsAssistant failed", error);
+    turn.error = error;
+    turn.finished = true;
+  } finally {
+    if (turn.finished) {
+      fireWaiter(turn, "done");
+      cleanupTurn(turn);
+    }
+  }
+}
+
+function buildResponse(turn, event) {
+  const toolCalls = turn.toolCalls.splice(0);
+  const sessionId = turn.claudeSessionId ?? undefined;
+
+  if (event === "pending") {
+    return { reply: turn.replyText, pendingAction: turn.pendingAction, toolCalls, sessionId };
+  }
+
+  if (event === "timeout") {
     return {
       reply: "I'm having trouble reaching the AI assistant right now — please try again shortly.",
       pendingAction: null,
       toolCalls,
-      history: messages,
+      sessionId,
     };
   }
+
+  // event === "done"
+  if (turn.error) {
+    console.error("[opsAiAssistant.service] converseOpsAssistant failed", turn.error);
+    return {
+      reply: "I'm having trouble reaching the AI assistant right now — please try again shortly.",
+      pendingAction: null,
+      toolCalls,
+      sessionId,
+    };
+  }
+  if (turn.stopReason === "refusal") {
+    return {
+      reply: "Sorry, I can't help with that — could you rephrase your request?",
+      pendingAction: null,
+      toolCalls,
+      sessionId,
+    };
+  }
+  if (turn.resultSubtype === "success") {
+    return {
+      reply: turn.finalText || turn.replyText || "Done.",
+      pendingAction: null,
+      toolCalls,
+      sessionId,
+    };
+  }
+  if (turn.resultSubtype === "error_max_turns") {
+    return {
+      reply: "Let's continue this in a moment — please try sending your last message again.",
+      pendingAction: null,
+      toolCalls,
+      sessionId,
+    };
+  }
+  return {
+    reply: "Sorry, something went wrong on my end — could you try that again?",
+    pendingAction: null,
+    toolCalls,
+    sessionId,
+  };
+}
+
+async function waitForEvent(turn, waiterPromise) {
+  let timeoutHandle;
+  const timeout = new Promise((resolve) => {
+    timeoutHandle = setTimeout(() => resolve("timeout"), TURN_WAIT_TIMEOUT_MS);
+  });
+  try {
+    return await Promise.race([waiterPromise, timeout]);
+  } finally {
+    clearTimeout(timeoutHandle);
+  }
+}
+
+async function startTurn(user, { message, sessionId }, meta) {
+  if (sessionId && activeTurns.has(sessionId) && !activeTurns.get(sessionId).finished) {
+    return {
+      reply: "I'm still working on your last message — one moment.",
+      pendingAction: null,
+      toolCalls: [],
+      sessionId,
+    };
+  }
+
+  const turn = createTurnState();
+  const waiterPromise = armWaiter(turn);
+  const server = buildOpsMcpServer(user, turn, meta);
+
+  const asyncGenerator = query({
+    prompt: message,
+    options: {
+      resume: sessionId || undefined,
+      settingSources: [],
+      systemPrompt: buildSystemPrompt(),
+      model: env.ANTHROPIC_MODEL,
+      mcpServers: { [SERVER_NAME]: server },
+      allowedTools: qualifiedToolNames(),
+      disallowedTools: DISALLOWED_BUILTIN_TOOLS,
+      canUseTool: denyAnythingNotOurs,
+      maxTurns: MAX_TOOL_ITERATIONS,
+      abortController: turn.abortController,
+    },
+  });
+
+  runConsumptionLoop(turn, asyncGenerator);
+  const event = await waitForEvent(turn, waiterPromise);
+  return buildResponse(turn, event);
+}
+
+async function continueTurn(sessionId, confirmAction) {
+  const turn = activeTurns.get(sessionId);
+  if (!turn || !turn.confirmResolver || turn.finished) {
+    return {
+      reply: "There's nothing pending to confirm — what would you like to do?",
+      pendingAction: null,
+      toolCalls: [],
+      sessionId,
+    };
+  }
+
+  const waiterPromise = armWaiter(turn);
+  const resolve = turn.confirmResolver;
+  turn.confirmResolver = null;
+  resolve(confirmAction);
+
+  const event = await waitForEvent(turn, waiterPromise);
+  return buildResponse(turn, event);
 }
 
 /**
  * Multi-turn conversational ops assistant for Business Owner/Manager users.
- * Stateless like the customer assistant (aiOrderAssistant.service.js) — the
- * caller resends the full raw Anthropic `history` every turn. Exactly one of
- * `message` (a normal chat turn) or `confirmAction` ("confirm"/"cancel", for
- * a mutating tool call the previous turn paused on) is expected; the route's
- * opsAiAssistantRequestSchema already enforces that. Never throws.
+ * Unlike the older raw-Messages-API design, the client no longer resends
+ * conversation history — it round-trips an opaque `sessionId` instead,
+ * which keys activeTurns/the Agent SDK's own resumable session. Never
+ * throws.
  */
-export async function converseOpsAssistant(user, { history, message, confirmAction }, meta) {
-  if (!isAiConfigured()) {
+export async function converseOpsAssistant(user, { sessionId, message, confirmAction }, meta) {
+  if (!isAgentSdkConfigured()) {
     return {
       reply:
         "The AI ops assistant isn't set up for this business yet — please use the dashboard directly for now.",
       pendingAction: null,
       toolCalls: [],
-      history,
+      sessionId,
     };
   }
 
-  if (JSON.stringify(history).length > HISTORY_MAX_BYTES) {
+  try {
+    if (confirmAction) {
+      return await continueTurn(sessionId, confirmAction);
+    }
+    return await startTurn(user, { message, sessionId }, meta);
+  } catch (error) {
+    console.error("[opsAiAssistant.service] converseOpsAssistant failed", error);
     return {
-      reply: "This conversation has gotten quite long — please start a new chat.",
+      reply: "I'm having trouble reaching the AI assistant right now — please try again shortly.",
       pendingAction: null,
       toolCalls: [],
-      history: [],
+      sessionId,
     };
   }
-
-  const messages = [...history];
-  const toolCalls = [];
-
-  if (confirmAction) {
-    const toolUse = findTrailingToolUse(messages);
-    const toolDef = toolUse ? MUTATING_TOOLS[toolUse.name] : null;
-    if (!toolUse || !toolDef) {
-      return {
-        reply: "There's nothing pending to confirm — what would you like to do?",
-        pendingAction: null,
-        toolCalls,
-        history: messages,
-      };
-    }
-    const settled = await settlePendingAction(user, toolUse, toolDef, confirmAction, meta, toolCalls);
-    messages.push(settled);
-  } else {
-    messages.push({ role: "user", content: message });
-  }
-
-  return runLoop(user, messages, toolCalls);
 }

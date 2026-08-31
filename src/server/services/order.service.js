@@ -202,7 +202,11 @@ export async function createOrder(user, input, meta) {
     (sum, item) => sum + item.quantity * item.unitPrice,
     0
   );
-  const totalAmount = Math.max(0, subtotal + deliveryFee - input.discount);
+  // Same "omitted means the safe default" fallback as deliveryFee above —
+  // aiCreateOrderInputSchema deliberately omits discount entirely (its own
+  // comment promises callers "a zero discount"), so this must not assume
+  // it's always present the way createOrderSchema's human-facing route does.
+  const totalAmount = Math.max(0, subtotal + deliveryFee - (input.discount ?? 0));
 
   if (totalAmount < orderSettings.minOrderAmount) {
     throw new ValidationError(
